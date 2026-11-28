@@ -51,7 +51,9 @@ class EmacsDaemonIntegrationTest < Minitest::Test
         err_reader.join(1)
         flunk "Emacs daemon exited prematurely (#{wait_thr.value}): stdout=#{out_buf.inspect} stderr=#{err_buf.inspect}"
       end
-      flunk "Timed out waiting for Emacs daemon socket at #{socket_path}: stderr=#{err_buf.inspect}" if Time.now > deadline
+      if Time.now > deadline
+        flunk "Timed out waiting for Emacs daemon socket at #{socket_path}: stderr=#{err_buf.inspect}"
+      end
 
       sleep 0.02
     end
@@ -67,13 +69,11 @@ class EmacsDaemonIntegrationTest < Minitest::Test
         nil
       end
     end
-    if wait_thr
-      unless wait_thr.join(5)
-        Process.kill("TERM", wait_thr.pid)
-        unless wait_thr.join(2)
-          Process.kill("KILL", wait_thr.pid)
-          wait_thr.join(1)
-        end
+    if wait_thr && !wait_thr.join(5)
+      Process.kill("TERM", wait_thr.pid)
+      unless wait_thr.join(2)
+        Process.kill("KILL", wait_thr.pid)
+        wait_thr.join(1)
       end
     end
     out_reader&.join(1)
@@ -93,7 +93,7 @@ class EmacsDaemonIntegrationTest < Minitest::Test
     escaped_buffer = escape_elisp(buffer_name)
     escaped_text = escape_elisp(expected_text)
 
-    reply = EmacsDebug::SocketClient.eval(<<~ELISP)
+    lisp = <<~ELISP
       (progn
         (let ((buf (get-buffer "#{escaped_buffer}")))
           (unless buf
@@ -123,6 +123,7 @@ class EmacsDaemonIntegrationTest < Minitest::Test
                   (error "Expected highlight on line #{expected_line}, got %d" (line-number-at-pos (overlay-start ov))))))))
         "VERIFIED")
     ELISP
+    reply = EmacsDebug::SocketClient.eval(lisp)
 
     assert_includes EmacsDebug::EmacsServerProtocol.unquote(reply), "VERIFIED"
   end

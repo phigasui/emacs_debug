@@ -6,6 +6,8 @@ require "socket"
 require "tmpdir"
 
 class EmacsServerProtocolTest < Minitest::Test
+  Protocol = EmacsDebug::EmacsServerProtocol
+
   def with_env(overrides)
     saved = overrides.keys.to_h { |k| [k, ENV[k]] }
     overrides.each do |k, v|
@@ -22,7 +24,7 @@ class EmacsServerProtocolTest < Minitest::Test
     ready_to_close = Queue.new
     received = nil
     thread = Thread.new do
-      if IO.select([server], nil, nil, 2)
+      if server.wait_readable(2)
         client = server.accept
         received = client.gets("\n")
         client.write(reply)
@@ -71,6 +73,22 @@ class EmacsServerProtocolTest < Minitest::Test
     FileUtils.rm_rf(dir) if dir
   end
 
+  def test_quote_escapes_special_characters
+    assert_equal "&&", Protocol.quote("&")
+    assert_equal "&-", Protocol.quote("-")
+    assert_equal "&n", Protocol.quote("\n")
+    assert_equal "&_", Protocol.quote(" ")
+  end
+
+  def test_quote_leaves_ordinary_characters_untouched
+    assert_equal "abcDEF123", Protocol.quote("abcDEF123")
+  end
+
+  def test_quote_escapes_ampersand_before_others
+    # "& " must become "&&&_", not "&&_" (ampersand escaped first).
+    assert_equal "&&&_", Protocol.quote("& ")
+  end
+
   def test_quote_and_unquote_roundtrip
     samples = [
       "simple",
@@ -80,10 +98,10 @@ class EmacsServerProtocolTest < Minitest::Test
     ]
 
     samples.each do |sample|
-      quoted = EmacsDebug::EmacsServerProtocol.quote(sample)
+      quoted = Protocol.quote(sample)
       refute_includes quoted, " "
       refute_includes quoted, "\n"
-      assert_equal sample, EmacsDebug::EmacsServerProtocol.unquote(quoted)
+      assert_equal sample, Protocol.unquote(quoted)
     end
   end
 
@@ -92,11 +110,35 @@ class EmacsServerProtocolTest < Minitest::Test
     server_sock.write("-emacs-pid 1234\n-print nil&n\n")
     server_sock.flush
 
-    reply = EmacsDebug::EmacsServerProtocol.read_reply(client_sock, 1)
+    reply = Protocol.read_reply(client_sock, 1)
     assert_equal "-emacs-pid 1234\n-print nil&n\n", reply
   ensure
     client_sock&.close
     server_sock&.close
+  end
+
+  def test_read_reply_returns_on_eof
+    reader, writer = UNIXSocket.pair
+    writer.write("partial data without terminator")
+    writer.close
+
+    assert_equal "partial data without terminator", Protocol.read_reply(reader, 5)
+  ensure
+    reader.close
+  end
+
+  def test_read_reply_handles_split_arrival
+    reader, writer = UNIXSocket.pair
+    writer.write("-pri")
+    reader_thread = Thread.new { Protocol.read_reply(reader, 5) }
+    # Give the reader a moment to block, then complete the line.
+    Thread.pass
+    writer.write("nt done\n")
+    writer.close
+
+    assert_equal "-print done\n", reader_thread.value
+  ensure
+    reader.close
   end
 
   def test_read_reply_raises_unquoted_error_while_socket_stays_open
@@ -105,7 +147,7 @@ class EmacsServerProtocolTest < Minitest::Test
     server_sock.flush
 
     err = assert_raises(EmacsDebug::EmacsServerProtocol::Error) do
-      EmacsDebug::EmacsServerProtocol.read_reply(client_sock, 1)
+      Protocol.read_reply(client_sock, 1)
     end
     assert_equal "Symbol's function is void: foo-bar\n& baz", err.message
   ensure
@@ -125,7 +167,7 @@ class EmacsServerProtocolTest < Minitest::Test
     end
 
     err = assert_raises(EmacsDebug::EmacsServerProtocol::Error) do
-      EmacsDebug::EmacsServerProtocol.read_reply(client_sock, 2)
+      Protocol.read_reply(client_sock, 2)
     end
     assert_equal "日本語 エラー", err.message
   ensure
@@ -140,7 +182,7 @@ class EmacsServerProtocolTest < Minitest::Test
     server_sock.close
 
     err = assert_raises(EmacsDebug::EmacsServerProtocol::Error) do
-      EmacsDebug::EmacsServerProtocol.read_reply(client_sock, 1)
+      Protocol.read_reply(client_sock, 1)
     end
     assert_equal "eof error", err.message
   ensure
@@ -154,7 +196,7 @@ class EmacsServerProtocolTest < Minitest::Test
       server_sock.close
 
       err = assert_raises(EmacsDebug::EmacsServerProtocol::Error) do
-        EmacsDebug::EmacsServerProtocol.read_reply(client_sock, 1)
+        Protocol.read_reply(client_sock, 1)
       end
       assert_equal "Emacs server returned an error", err.message
     ensure
@@ -167,7 +209,7 @@ class EmacsServerProtocolTest < Minitest::Test
     server_sock.write("-emacs-pid 1234\n-print \"&-error&_harmless\"&n\n")
     server_sock.flush
 
-    reply = EmacsDebug::EmacsServerProtocol.read_reply(client_sock, 1)
+    reply = Protocol.read_reply(client_sock, 1)
     assert_includes reply, '-print "&-error&_harmless"&n'
   ensure
     client_sock&.close
@@ -178,7 +220,7 @@ class EmacsServerProtocolTest < Minitest::Test
     client_sock, server_sock = Socket.pair(:UNIX, :STREAM)
 
     err = assert_raises(EmacsDebug::EmacsServerProtocol::Error) do
-      EmacsDebug::EmacsServerProtocol.read_reply(client_sock, 0.05)
+      Protocol.read_reply(client_sock, 0.05)
     end
     assert_match(/did not respond within/, err.message)
   ensure
