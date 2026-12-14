@@ -25,13 +25,38 @@ module EmacsDebug
       @host_root || ENV["EMACS_DEBUG_HOST_ROOT"]
     end
 
+    # Returns whether +file+ is +app_root+ itself or lives under it on a
+    # directory boundary (so "/app" does not match "/app2/foo.rb").
+    def app_path?(file)
+      path_within_root?(file, app_root)
+    end
+
     # Rewrites a path from this process's view to the Emacs process's view.
     # A no-op unless both roots are set and the path actually lives under
     # container_root (files outside the checkout, e.g. gems, are left be).
     def resolve_path(file)
-      return file unless host_root && container_root && file.start_with?(container_root)
+      root = container_root
+      return file unless host_root && path_within_root?(file, root)
 
-      File.join(host_root, file.delete_prefix(container_root))
+      prefix = root_prefix(root.to_s)
+      return host_root.to_s unless file.start_with?(prefix)
+
+      File.join(host_root.to_s, file.delete_prefix(prefix))
+    end
+
+    private
+
+    def path_within_root?(file, root)
+      return false unless file && root
+
+      root_str = root.to_s
+      return false if root_str.empty?
+
+      file == root_str || file.start_with?(root_prefix(root_str))
+    end
+
+    def root_prefix(root)
+      root.end_with?("/") ? root : "#{root}/"
     end
   end
 end

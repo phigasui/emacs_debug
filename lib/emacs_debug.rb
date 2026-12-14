@@ -50,9 +50,10 @@ module EmacsDebug
     def open_error(exception)
       return unless available?
 
-      app_root = configuration.app_root
+      return unless configuration.app_root
+
       app_location = exception.backtrace_locations&.find do |loc|
-        app_root && loc.absolute_path&.start_with?(app_root)
+        configuration.app_path?(loc.absolute_path)
       end
       return unless app_location
 
