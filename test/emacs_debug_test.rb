@@ -105,6 +105,47 @@ class EmacsDebugTest < Minitest::Test
     assert_includes lisp, 'invalid \"input\"'
   end
 
+  def test_open_error_matches_app_root_on_directory_boundary_without_trailing_slash
+    EmacsDebug.app_root = "/app"
+    EmacsDebug.container_root = "/app"
+    EmacsDebug.host_root = "/Users/me/myapp"
+
+    loc_class = Struct.new(:absolute_path, :lineno)
+    fake_err = StandardError.new("boom")
+    fake_err.define_singleton_method(:backtrace_locations) do
+      [
+        loc_class.new(nil, 1),
+        loc_class.new("/app2/models/other.rb", 10),
+        loc_class.new("/app/models/user.rb", 42)
+      ]
+    end
+
+    with_mocked_emacs do
+      EmacsDebug.open_error(fake_err)
+    end
+
+    assert_equal 1, @captured_lisp.size
+    lisp = @captured_lisp.first
+
+    assert_includes lisp, "/Users/me/myapp/models/user.rb"
+    assert_includes lisp, "(forward-line (1- 42))"
+    refute_includes lisp, "/app2/models/other.rb"
+  end
+
+  def test_open_error_ignores_sibling_directory_when_app_root_lacks_trailing_slash
+    EmacsDebug.app_root = "/app"
+
+    fake_loc = Struct.new(:absolute_path, :lineno).new("/app2/models/user.rb", 10)
+    fake_err = StandardError.new("boom")
+    fake_err.define_singleton_method(:backtrace_locations) { [fake_loc] }
+
+    with_mocked_emacs do
+      EmacsDebug.open_error(fake_err)
+    end
+
+    assert_empty @captured_lisp
+  end
+
   def test_elisp_evaluates_in_emacs_batch_default_and_customized
     skip "emacs binary not available" unless system("which emacs > /dev/null 2>&1")
 
@@ -218,5 +259,61 @@ class ConfigurationTest < Minitest::Test
 
   def test_resolve_path_is_identity_for_paths_outside_container_root
     assert_equal "/gems/foo.rb", @config.resolve_path("/gems/foo.rb")
+  end
+
+  def test_resolve_path_without_trailing_slashes_on_roots
+    @config.container_root = "/app"
+    @config.host_root = "/Users/me/myapp"
+
+    assert_equal "/Users/me/myapp/models/user.rb", @config.resolve_path("/app/models/user.rb")
+    assert_equal "/Users/me/myapp", @config.resolve_path("/app")
+    assert_equal "/Users/me/myapp/", @config.resolve_path("/app/")
+  end
+
+  def test_resolve_path_with_mixed_trailing_slashes
+    @config.container_root = "/app"
+    @config.host_root = "/Users/me/myapp/"
+    assert_equal "/Users/me/myapp/models/user.rb", @config.resolve_path("/app/models/user.rb")
+
+    @config.container_root = "/app/"
+    @config.host_root = "/Users/me/myapp"
+    assert_equal "/Users/me/myapp/models/user.rb", @config.resolve_path("/app/models/user.rb")
+  end
+
+  def test_resolve_path_does_not_match_sibling_directory_without_trailing_slash
+    @config.container_root = "/app"
+    @config.host_root = "/Users/me/myapp"
+
+    assert_equal "/app2/foo.rb", @config.resolve_path("/app2/foo.rb")
+  end
+
+  def test_resolve_path_handles_root_directory_and_empty_or_nil_inputs
+    @config.container_root = "/"
+    @config.host_root = "/host"
+    assert_equal "/host/etc/hosts", @config.resolve_path("/etc/hosts")
+
+    @config.container_root = ""
+    assert_equal "/app/foo.rb", @config.resolve_path("/app/foo.rb")
+
+    @config.container_root = "/app"
+    assert_nil @config.resolve_path(nil)
+  end
+
+  def test_app_path_matches_on_directory_boundary
+    @config.app_root = "/app"
+    assert @config.app_path?("/app/models/user.rb")
+    assert @config.app_path?("/app")
+    refute @config.app_path?("/app2/models/user.rb")
+    refute @config.app_path?(nil)
+
+    @config.app_root = "/app/"
+    assert @config.app_path?("/app/models/user.rb")
+    refute @config.app_path?("/app2/models/user.rb")
+
+    @config.app_root = ""
+    refute @config.app_path?("/app/models/user.rb")
+
+    @config.app_root = nil
+    refute @config.app_path?("/app/models/user.rb")
   end
 end
