@@ -38,6 +38,19 @@ class SocketClientTest < Minitest::Test
     assert_equal "/run/user/1000/emacs/myname", Client.socket_path
   end
 
+  def test_socket_path_falls_back_when_emacs_socket_name_is_empty
+    ENV["EMACS_SOCKET_NAME"] = ""
+    ENV["XDG_RUNTIME_DIR"] = "/run/user/1000"
+    assert_equal "/run/user/1000/emacs/server", Client.socket_path
+  end
+
+  def test_socket_path_falls_back_to_tmp_when_tmpdir_is_empty
+    ENV["EMACS_SOCKET_NAME"] = ""
+    ENV["XDG_RUNTIME_DIR"] = ""
+    ENV["TMPDIR"] = ""
+    assert_equal "/tmp/emacs#{Process.uid}/server", Client.socket_path
+  end
+
   def test_available_is_false_without_a_socket
     ENV["EMACS_SOCKET_NAME"] = "/nonexistent/path/socket"
     refute Client.available?

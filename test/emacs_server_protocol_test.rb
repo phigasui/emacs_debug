@@ -2,6 +2,7 @@
 
 require "test_helper"
 require "fileutils"
+require "minitest/mock"
 require "socket"
 require "tmpdir"
 
@@ -71,6 +72,13 @@ class EmacsServerProtocolTest < Minitest::Test
     end
   ensure
     FileUtils.rm_rf(dir) if dir
+  end
+
+  def test_resolve_name_falls_back_to_server_when_nil_or_empty
+    assert_equal "/default/dir/server", Protocol.resolve_name(nil, "/default/dir")
+    assert_equal "/default/dir/server", Protocol.resolve_name("", "/default/dir")
+    assert_equal "/default/dir/custom", Protocol.resolve_name("custom", "/default/dir")
+    assert_equal "/abs/sock", Protocol.resolve_name("/abs/sock", "/default/dir")
   end
 
   def test_quote_escapes_special_characters
@@ -202,6 +210,74 @@ class EmacsServerProtocolTest < Minitest::Test
     ensure
       client_sock&.close
     end
+  end
+
+  def test_read_reply_raises_on_argumentless_error_while_socket_stays_open
+    ["-error\n", "-emacs-pid 1234\n-error\n"].each do |payload|
+      client_sock, server_sock = Socket.pair(:UNIX, :STREAM)
+      server_sock.write(payload)
+      server_sock.flush
+
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      err = assert_raises(EmacsDebug::EmacsServerProtocol::Error) do
+        Protocol.read_reply(client_sock, 2)
+      end
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+      assert_equal "Emacs server returned an error", err.message
+      assert_operator elapsed, :<, 1.0
+    ensure
+      client_sock&.close
+      server_sock&.close
+    end
+  end
+
+  def test_read_reply_waits_for_newline_after_bare_error_chunk
+    client_sock, server_sock = Socket.pair(:UNIX, :STREAM)
+    writer = Thread.new do
+      server_sock.write("-error")
+      server_sock.flush
+      sleep 0.02
+      server_sock.write(" split&_message\n")
+      server_sock.flush
+    end
+
+    err = assert_raises(EmacsDebug::EmacsServerProtocol::Error) do
+      Protocol.read_reply(client_sock, 2)
+    end
+    assert_equal "split message", err.message
+  ensure
+    writer&.join(2)
+    client_sock&.close
+    server_sock&.close
+  end
+
+  def test_read_reply_uses_monotonic_clock_for_timeout
+    client_sock, server_sock = Socket.pair(:UNIX, :STREAM)
+
+    clock_ids = []
+    readings = [100.0, 100.0, 102.0]
+    fake_clock = lambda do |clock_id, *_args|
+      clock_ids << clock_id
+      readings.shift
+    end
+
+    Time.stub(:now, -> { flunk "read_reply should not use wall-clock Time.now" }) do
+      Process.stub(:clock_gettime, fake_clock) do
+        server_sock.write("-emacs-pid 1234\n")
+        server_sock.flush
+
+        err = assert_raises(EmacsDebug::EmacsServerProtocol::Error) do
+          Protocol.read_reply(client_sock, 1)
+        end
+        assert_match(/did not respond within 1s/, err.message)
+      end
+    end
+
+    assert_equal [Process::CLOCK_MONOTONIC] * 3, clock_ids
+  ensure
+    client_sock&.close
+    server_sock&.close
   end
 
   def test_read_reply_ignores_escaped_error_text_in_print_payload

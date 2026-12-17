@@ -47,7 +47,8 @@ module EmacsDebug
         runtime_dir = ENV["XDG_RUNTIME_DIR"]
         return File.join(runtime_dir, "emacs") unless runtime_dir.to_s.empty?
 
-        File.join(ENV["TMPDIR"] || "/tmp", "emacs#{Process.uid}")
+        tmpdir = ENV["TMPDIR"]
+        File.join(tmpdir.to_s.empty? ? "/tmp" : tmpdir, "emacs#{Process.uid}")
       end
     end
   end
