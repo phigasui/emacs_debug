@@ -25,6 +25,15 @@ class TcpClientTest < Minitest::Test
     assert_equal "/mnt/server/docker", Client.server_file_path
   end
 
+  def test_server_file_path_falls_back_to_default_when_env_is_empty
+    ENV.delete("EMACS_SERVER_FILE")
+    default_path = Client.server_file_path
+
+    ENV["EMACS_SERVER_FILE"] = ""
+    assert_equal default_path, Client.server_file_path
+    assert default_path.end_with?("/server")
+  end
+
   def test_read_server_file_parses_valid_file
     with_server_file("192.168.0.1:12345 6789\n#{'a' * 64}") do |path|
       ENV["EMACS_SERVER_FILE"] = path
