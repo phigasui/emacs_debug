@@ -6,13 +6,34 @@ module EmacsDebug
   # and corrupt the program.
   module Lisp
     HIGHLIGHT_COLOR = "#ffff00".freeze
+    BYTE_ENCODINGS = [Encoding::BINARY, Encoding::US_ASCII].freeze
 
     class << self
       # Escapes the contents of a Lisp string literal: \ -> \\, " -> \",
       # newline -> \n. The order matters -- backslashes are doubled first
       # so the escapes we add afterwards aren't themselves re-escaped.
       def escape(text)
-        text.gsub("\\", "\\\\\\\\").gsub('"', '\\"').gsub("\n", '\\n')
+        utf8(text).gsub("\\", "\\\\\\\\").gsub('"', '\\"').gsub("\n", '\\n')
+      end
+
+      # Returns TEXT as a valid UTF-8 string so `gsub` and interpolation into
+      # our (UTF-8) snippets can't raise. Debug text and exception messages
+      # may carry invalid byte sequences or come in another encoding:
+      # - UTF-8 with invalid bytes: invalid bytes become U+FFFD.
+      # - ASCII-8BIT (binary) or US-ASCII: usually UTF-8 bytes read without
+      #   an encoding (or under LANG=C), so they are reinterpreted as UTF-8
+      #   and scrubbed rather than having every high byte replaced.
+      # - Any other encoding: transcoded, replacing invalid/undefined chars.
+      #   Encodings with no converter (e.g. UTF-7) fall back to the binary
+      #   treatment.
+      def utf8(text)
+        text = text.to_s
+        return text.scrub if text.encoding == Encoding::UTF_8
+        return text.dup.force_encoding(Encoding::UTF_8).scrub if BYTE_ENCODINGS.include?(text.encoding)
+
+        text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+      rescue EncodingError
+        text.dup.force_encoding(Encoding::UTF_8).scrub
       end
 
       # A complete Lisp string literal (surrounding quotes included) for an
@@ -50,7 +71,7 @@ module EmacsDebug
       # whole step; `emacs-debug-buffer-mode` replaces `special-mode`.
       def display_in_buffer(name, file, line, text)
         line = Integer(line)
-        header = "=== [Triggered at #{file}:#{line}] ===\n\n"
+        header = "=== [Triggered at #{utf8(file)}:#{line}] ===\n\n"
         <<~LISP.chomp
           (if (and (boundp 'emacs-debug-display-buffer-function) emacs-debug-display-buffer-function)
               (funcall emacs-debug-display-buffer-function #{string(name)} #{string(file)} #{line} #{string(text)})
