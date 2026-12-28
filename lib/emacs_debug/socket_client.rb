@@ -26,22 +26,33 @@ module EmacsDebug
       end
 
       # Evaluates LISP on the server. Raises Error if there's no server to
-      # talk to, if it doesn't reply within TIMEOUT seconds, or if the
-      # server returns an `-error` reply.
+      # talk to, the connection is refused or fails (including a socket path
+      # too long for a Unix-domain address), it doesn't reply within TIMEOUT
+      # seconds, or the server returns an `-error` reply.
       def eval(lisp, timeout: EmacsServerProtocol::DEFAULT_TIMEOUT)
         path = socket_path
         raise Error, "no Emacs socket at #{path}" unless File.socket?(path)
 
-        socket = UNIXSocket.new(path)
+        socket = connect(path)
         socket.write("-eval #{EmacsServerProtocol.quote(lisp)} \n")
         EmacsServerProtocol.read_reply(socket, timeout)
-      rescue SystemCallError => e
+      rescue SystemCallError, IOError => e
         raise Error, "couldn't reach Emacs socket at #{path}: #{e.message}"
       ensure
         socket&.close
       end
 
       private
+
+      # UNIXSocket.new raises ArgumentError when PATH exceeds the platform's
+      # sun_path limit (~104 bytes on macOS, 108 on Linux). Rescue it only
+      # here so ArgumentErrors from our own code aren't mistaken for an
+      # unreachable server.
+      def connect(path)
+        UNIXSocket.new(path)
+      rescue ArgumentError => e
+        raise Error, "couldn't reach Emacs socket at #{path}: #{e.message}"
+      end
 
       def socket_dir
         runtime_dir = ENV["XDG_RUNTIME_DIR"]
