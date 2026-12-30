@@ -57,10 +57,15 @@ resolve_to_ip() {
     exit 1
   fi
 
+  # getent may print several lines (e.g. an IPv6 and an IPv4 address on a
+  # dual-stack host). emacsclient only understands IPv4, so keep the first
+  # IPv4 address and drop the rest -- a multi-line value would corrupt the
+  # server file.
   local resolved
-  resolved="$(docker run --rm alpine getent hosts "$h" 2>/dev/null | awk '{print $1}')"
+  resolved="$(docker run --rm alpine getent hosts "$h" 2>/dev/null |
+    awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $1; exit }')"
   if [ -z "$resolved" ]; then
-    echo "failed to resolve '$h' to an IP address (from inside a container)" >&2
+    echo "failed to resolve '$h' to an IPv4 address (from inside a container)" >&2
     exit 1
   fi
   echo "$resolved"
@@ -69,6 +74,18 @@ resolve_to_ip() {
 ip="$(resolve_to_ip "$host")"
 port="$(head -n1 "$source_file" | sed 's/.*://')"
 auth="$(sed -n '2p' "$source_file")"
+
+# The first line is "ADDRESS:PORT PID"; everything after the colon is kept
+# as is, but it must start with a numeric port. Refuse to touch DEST when
+# the source looks malformed, so a good copy is never replaced by a broken one.
+if ! [[ "$port" =~ ^[0-9]+([[:space:]].*)?$ ]]; then
+  echo "malformed emacs server file (no numeric port on line 1): $source_file" >&2
+  exit 1
+fi
+if [ -z "$auth" ]; then
+  echo "malformed emacs server file (no auth key on line 2): $source_file" >&2
+  exit 1
+fi
 
 # Remove any existing copy first: umask only applies to newly created files,
 # so overwriting a file left at 644 would briefly expose the new auth key.
