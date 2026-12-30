@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "minitest/mock"
 require "open3"
 require "tempfile"
 
@@ -9,6 +10,8 @@ class EmacsDebugTest < Minitest::Test
     @orig_app_root = EmacsDebug.app_root
     @orig_container_root = EmacsDebug.container_root
     @orig_host_root = EmacsDebug.host_root
+    @orig_timeout = EmacsDebug.configuration.instance_variable_get(:@timeout)
+    @orig_env_timeout = ENV["EMACS_DEBUG_TIMEOUT"]
     @captured_lisp = []
   end
 
@@ -16,6 +19,12 @@ class EmacsDebugTest < Minitest::Test
     EmacsDebug.app_root = @orig_app_root
     EmacsDebug.container_root = @orig_container_root
     EmacsDebug.host_root = @orig_host_root
+    EmacsDebug.timeout = @orig_timeout
+    if @orig_env_timeout.nil?
+      ENV.delete("EMACS_DEBUG_TIMEOUT")
+    else
+      ENV["EMACS_DEBUG_TIMEOUT"] = @orig_env_timeout
+    end
   end
 
   def with_mocked_emacs(eval_lisp: nil)
@@ -23,15 +32,20 @@ class EmacsDebugTest < Minitest::Test
     orig_eval_lisp = EmacsDebug.send(:method, :eval_lisp)
     captured = @captured_lisp
     handler = eval_lisp || ->(lisp) { captured << lisp }
+    sc = EmacsDebug.singleton_class
 
-    EmacsDebug.singleton_class.define_method(:available?) { true }
-    EmacsDebug.singleton_class.send(:define_method, :eval_lisp) { |lisp| handler.call(lisp) }
+    sc.send(:remove_method, :available?)
+    sc.send(:remove_method, :eval_lisp)
+    sc.define_method(:available?) { true }
+    sc.define_method(:eval_lisp) { |lisp| handler.call(lisp) }
     EmacsDebug.private_class_method :eval_lisp
 
     yield
   ensure
-    EmacsDebug.singleton_class.define_method(:available?, orig_available)
-    EmacsDebug.singleton_class.send(:define_method, :eval_lisp, orig_eval_lisp)
+    sc.send(:remove_method, :available?)
+    sc.send(:remove_method, :eval_lisp)
+    sc.define_method(:available?, orig_available)
+    sc.define_method(:eval_lisp, orig_eval_lisp)
     EmacsDebug.private_class_method :eval_lisp
   end
 
@@ -211,6 +225,100 @@ class EmacsDebugTest < Minitest::Test
     assert_equal "emacs_debug: RuntimeError: async failure\n", err
   end
 
+  def test_debug_returns_nil_when_unavailable
+    EmacsDebug.stub(:available?, false) do
+      assert_nil EmacsDebug.debug("hello")
+    end
+  end
+
+  def test_debug_serializes_calls_in_fifo_order_on_a_single_worker_thread
+    started_first = Queue.new
+    release_first = Queue.new
+    active = 0
+    max_active = 0
+    order = []
+    worker_threads = []
+    mu = Mutex.new
+
+    handler = lambda do |lisp|
+      label = lisp[/msg-(\d+)/, 1].to_i
+      mu.synchronize do
+        active += 1
+        max_active = active if active > max_active
+        worker_threads << Thread.current.object_id
+      end
+      if label == 1
+        started_first << true
+        release_first.pop
+      end
+      mu.synchronize do
+        order << label
+        active -= 1
+      end
+    end
+
+    jobs = []
+    with_mocked_emacs(eval_lisp: handler) do
+      (1..4).each do |i|
+        job = EmacsDebug.debug("msg-#{i}")
+        jobs << job
+        started_first.pop if i == 1
+      end
+      release_first << true
+      jobs.each { |j| assert_same j, j.join(5) }
+    ensure
+      release_first.close
+      jobs.each { |j| j&.join(5) }
+    end
+
+    assert_equal [1, 2, 3, 4], order
+    assert_equal 1, max_active
+    assert_equal 1, worker_threads.uniq.size
+    refute_equal Thread.current.object_id, worker_threads.first
+  end
+
+  def test_eval_lisp_passes_configured_timeout_to_clients
+    EmacsDebug.timeout = 1.25
+    received_socket_timeout = nil
+    received_tcp_timeout = nil
+
+    EmacsDebug::SocketClient.stub(:available?, true) do
+      EmacsDebug::SocketClient.stub(:eval, lambda { |_lisp, timeout:|
+        received_socket_timeout = timeout
+        raise EmacsDebug::EmacsServerProtocol::Error, "stale socket"
+      }) do
+        EmacsDebug::TcpClient.stub(:available?, true) do
+          EmacsDebug::TcpClient.stub(:eval, lambda { |_lisp, timeout:|
+            received_tcp_timeout = timeout
+            "-print nil&n\n"
+          }) do
+            EmacsDebug.send(:eval_lisp, "(+ 1 2)")
+          end
+        end
+      end
+    end
+
+    assert_equal 1.25, received_socket_timeout
+    assert_equal 1.25, received_tcp_timeout
+  end
+
+  def test_eval_lisp_uses_env_timeout_when_setter_is_nil
+    EmacsDebug.timeout = nil
+    ENV["EMACS_DEBUG_TIMEOUT"] = "2.5"
+    received_timeout = nil
+
+    EmacsDebug::SocketClient.stub(:available?, true) do
+      EmacsDebug::SocketClient.stub(:eval, lambda { |_lisp, timeout:|
+        received_timeout = timeout
+        "-print nil&n\n"
+      }) do
+        EmacsDebug.send(:eval_lisp, "(+ 1 2)")
+      end
+    end
+
+    assert_equal 2.5, received_timeout
+  end
+
   def test_elisp_evaluates_in_emacs_batch_default_and_customized
     skip "emacs binary not available" unless system("which emacs > /dev/null 2>&1")
 
@@ -299,17 +407,75 @@ end
 
 class ConfigurationTest < Minitest::Test
   def setup
+    @orig_env_timeout = ENV["EMACS_DEBUG_TIMEOUT"]
+    ENV.delete("EMACS_DEBUG_TIMEOUT")
     @config = EmacsDebug::Configuration.new
     @config.container_root = "/app/"
     @config.host_root = "/Users/me/myapp/"
   end
 
+  def teardown
+    if @orig_env_timeout.nil?
+      ENV.delete("EMACS_DEBUG_TIMEOUT")
+    else
+      ENV["EMACS_DEBUG_TIMEOUT"] = @orig_env_timeout
+    end
+  end
+
   def test_config_accessors_delegate_to_configuration
-    orig = EmacsDebug.host_root
+    orig_host = EmacsDebug.host_root
+    orig_timeout = EmacsDebug.configuration.instance_variable_get(:@timeout)
     EmacsDebug.host_root = "/Users/me/other/"
+    EmacsDebug.timeout = 3.5
     assert_equal "/Users/me/other/", EmacsDebug.configuration.host_root
+    assert_equal 3.5, EmacsDebug.configuration.timeout
+    assert_equal 3.5, EmacsDebug.timeout
   ensure
-    EmacsDebug.host_root = orig
+    EmacsDebug.host_root = orig_host
+    EmacsDebug.timeout = orig_timeout
+  end
+
+  def test_timeout_defaults_to_protocol_default
+    assert_equal EmacsDebug::EmacsServerProtocol::DEFAULT_TIMEOUT, @config.timeout
+  end
+
+  def test_timeout_reads_from_env_and_allows_explicit_override
+    ENV["EMACS_DEBUG_TIMEOUT"] = " 2.5 "
+    assert_equal 2.5, @config.timeout
+
+    @config.timeout = 4
+    assert_equal 4, @config.timeout
+
+    @config.timeout = nil
+    assert_equal 2.5, @config.timeout
+  end
+
+  def test_timeout_setter_rejects_invalid_values
+    [0, -1, -0.1, Float::INFINITY, -Float::INFINITY, Float::NAN, Complex(1, 0), "5", false].each do |invalid|
+      assert_raises(ArgumentError, "Expected ArgumentError for #{invalid.inspect}") do
+        @config.timeout = invalid
+      end
+    end
+  end
+
+  def test_timeout_silently_uses_default_when_env_is_empty_or_whitespace
+    ["", "   "].each do |blank|
+      ENV["EMACS_DEBUG_TIMEOUT"] = blank
+      _out, err = capture_io do
+        assert_equal EmacsDebug::EmacsServerProtocol::DEFAULT_TIMEOUT, @config.timeout
+      end
+      assert_equal "", err
+    end
+  end
+
+  def test_timeout_warns_and_uses_default_when_env_is_invalid
+    ["abc", "0", "-3", "Infinity", "NaN"].each do |invalid|
+      ENV["EMACS_DEBUG_TIMEOUT"] = invalid
+      _out, err = capture_io do
+        assert_equal EmacsDebug::EmacsServerProtocol::DEFAULT_TIMEOUT, @config.timeout
+      end
+      assert_match(/invalid EMACS_DEBUG_TIMEOUT=/, err)
+    end
   end
 
   def test_resolve_path_translates_container_path_to_host_path
