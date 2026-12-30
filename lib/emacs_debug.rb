@@ -68,22 +68,28 @@ module EmacsDebug
           #{Lisp.display_in_buffer('*Error*', file, line, exception.message)})
       LISP
       nil
+    rescue StandardError => e
+      warn_error(e)
+      nil
     end
 
     private
 
-    # Runs the Emacs interaction off the caller's thread so neither `debug`
-    # nor `open_error` ever blocks the app on network I/O (a client waits
-    # up to its timeout for a reply). Exceptions are swallowed with a
-    # warning rather than crashing the background thread silently -- this is
-    # opportunistic debug output, never something that should take the app
-    # down.
+    # Runs the Emacs interaction off the caller's thread so `debug` never
+    # blocks the app on network I/O (a client waits up to its timeout for a
+    # reply). Exceptions are swallowed with a warning rather than crashing
+    # the background thread silently -- this is opportunistic debug output,
+    # never something that should take the app down.
     def run_async
       Thread.new do
         yield
       rescue StandardError => e
-        warn "emacs_debug: #{e.class}: #{e.message}"
+        warn_error(e)
       end
+    end
+
+    def warn_error(error)
+      warn "emacs_debug: #{error.class}: #{error.message}"
     end
 
     # Talks to a local Emacs server directly, over its Unix socket

@@ -18,18 +18,21 @@ class EmacsDebugTest < Minitest::Test
     EmacsDebug.host_root = @orig_host_root
   end
 
-  def with_mocked_emacs
+  def with_mocked_emacs(eval_lisp: nil)
     orig_available = EmacsDebug.method(:available?)
     orig_eval_lisp = EmacsDebug.send(:method, :eval_lisp)
     captured = @captured_lisp
+    handler = eval_lisp || ->(lisp) { captured << lisp }
 
     EmacsDebug.singleton_class.define_method(:available?) { true }
-    EmacsDebug.singleton_class.send(:define_method, :eval_lisp) { |lisp| captured << lisp }
+    EmacsDebug.singleton_class.send(:define_method, :eval_lisp) { |lisp| handler.call(lisp) }
+    EmacsDebug.private_class_method :eval_lisp
 
     yield
   ensure
     EmacsDebug.singleton_class.define_method(:available?, orig_available)
     EmacsDebug.singleton_class.send(:define_method, :eval_lisp, orig_eval_lisp)
+    EmacsDebug.private_class_method :eval_lisp
   end
 
   def test_debug_generates_elisp_with_emacs_hooks_and_fallbacks
@@ -144,6 +147,68 @@ class EmacsDebugTest < Minitest::Test
     end
 
     assert_empty @captured_lisp
+  end
+
+  def test_open_error_rescues_unexpected_standard_error_from_eval_lisp_and_warns
+    EmacsDebug.app_root = "/app"
+
+    fake_loc = Struct.new(:absolute_path, :lineno).new("/app/models/user.rb", 42)
+    fake_err = StandardError.new("boom")
+    fake_err.define_singleton_method(:backtrace_locations) { [fake_loc] }
+
+    result = :not_nil
+    _out, err = capture_io do
+      with_mocked_emacs(eval_lisp: ->(_lisp) { raise "unexpected failure" }) do
+        result = EmacsDebug.open_error(fake_err)
+      end
+    end
+
+    assert_nil result
+    assert_equal "emacs_debug: RuntimeError: unexpected failure\n", err
+  end
+
+  def test_open_error_rescues_unexpected_standard_error_before_eval_lisp_and_warns
+    EmacsDebug.app_root = "/app"
+
+    fake_loc = Struct.new(:absolute_path, :lineno).new("/app/models/user.rb", nil)
+    fake_err = StandardError.new("boom")
+    fake_err.define_singleton_method(:backtrace_locations) { [fake_loc] }
+
+    result = :not_nil
+    _out, err = capture_io do
+      with_mocked_emacs do
+        result = EmacsDebug.open_error(fake_err)
+      end
+    end
+
+    assert_nil result
+    assert_match(/\Aemacs_debug: TypeError: /, err)
+    assert_empty @captured_lisp
+  end
+
+  def test_open_error_does_not_swallow_non_standard_error_exceptions
+    EmacsDebug.app_root = "/app"
+
+    fake_loc = Struct.new(:absolute_path, :lineno).new("/app/models/user.rb", 42)
+    fake_err = StandardError.new("boom")
+    fake_err.define_singleton_method(:backtrace_locations) { [fake_loc] }
+
+    with_mocked_emacs(eval_lisp: ->(_lisp) { raise Interrupt, "interrupted" }) do
+      assert_raises(Interrupt) do
+        EmacsDebug.open_error(fake_err)
+      end
+    end
+  end
+
+  def test_debug_rescues_unexpected_standard_error_and_warns
+    _out, err = capture_io do
+      with_mocked_emacs(eval_lisp: ->(_lisp) { raise "async failure" }) do
+        thread = EmacsDebug.debug("hello")
+        thread.join
+      end
+    end
+
+    assert_equal "emacs_debug: RuntimeError: async failure\n", err
   end
 
   def test_elisp_evaluates_in_emacs_batch_default_and_customized
