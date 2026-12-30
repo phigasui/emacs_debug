@@ -55,9 +55,11 @@ end
 local socket or a TCP server file exists), so it's safe to call `debug` /
 `open_error` unconditionally — they're no-ops when Emacs isn't reachable.
 
-`debug` does its Emacs I/O on a background thread (it returns the Thread), so
-it never blocks your app while waiting for a reply. `open_error` is
-synchronous so an error report isn't lost if the process exits right after.
+`debug` enqueues its Emacs I/O onto a single background worker thread (with a
+bounded FIFO queue) and returns a job handle responding to `#join` (or `nil`
+when Emacs isn't reachable), so calls are delivered in order without spawning
+unbounded threads or blocking your app while waiting for a reply. `open_error`
+is synchronous so an error report isn't lost if the process exits right after.
 If the request can't be delivered (no server accepts it), a one-line warning
 is written to `$stderr` rather than interrupting your program.
 
@@ -68,6 +70,7 @@ is written to `$stderr` rather than interrupting your program.
 | `EmacsDebug.app_root=` | `Rails.root/app/` when Rails is defined | Restricts `open_error` to backtrace frames under this path |
 | `EmacsDebug.container_root=` | `Rails.root/` when Rails is defined | The checkout root as seen by *this* process (e.g. `/app/` in a container) |
 | `EmacsDebug.host_root=` | `ENV["EMACS_DEBUG_HOST_ROOT"]` | The same checkout's root as seen by the Emacs process, used to translate container paths to host paths |
+| `EmacsDebug.timeout=` | `ENV["EMACS_DEBUG_TIMEOUT"]` or `10` (seconds) | Maximum time (in seconds) clients wait when connecting to or reading a reply from Emacs |
 
 `container_root` / `host_root` only matter when Ruby runs somewhere other
 than where Emacs runs (typically: Ruby in Docker, Emacs on the host).

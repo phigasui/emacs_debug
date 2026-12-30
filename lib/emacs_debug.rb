@@ -1,5 +1,6 @@
 require "pp"
 require_relative "emacs_debug/version"
+require_relative "emacs_debug/async_worker"
 require_relative "emacs_debug/configuration"
 require_relative "emacs_debug/lisp"
 require_relative "emacs_debug/socket_client"
@@ -19,7 +20,12 @@ module EmacsDebug
 
     # Delegate the config accessors so the public API stays
     # `EmacsDebug.app_root = ...` etc.
-    %i[app_root app_root= container_root container_root= host_root host_root=].each do |m|
+    %i[
+      app_root app_root=
+      container_root container_root=
+      host_root host_root=
+      timeout timeout=
+    ].each do |m|
       define_method(m) { |*args| configuration.public_send(m, *args) }
     end
 
@@ -75,17 +81,13 @@ module EmacsDebug
 
     private
 
-    # Runs the Emacs interaction off the caller's thread so `debug` never
-    # blocks the app on network I/O (a client waits up to its timeout for a
-    # reply). Exceptions are swallowed with a warning rather than crashing
-    # the background thread silently -- this is opportunistic debug output,
-    # never something that should take the app down.
-    def run_async
-      Thread.new do
-        yield
-      rescue StandardError => e
-        warn_error(e)
-      end
+    # Serializes Emacs interactions onto a single background worker thread so
+    # `debug` never blocks the app on network I/O and never spawns unbounded
+    # threads under burst calls. Exceptions are swallowed with a warning rather
+    # than crashing the worker -- this is opportunistic debug output, never
+    # something that should take the app down.
+    def run_async(&)
+      @async_worker.enqueue(&)
     end
 
     def warn_error(error)
@@ -96,10 +98,11 @@ module EmacsDebug
     # (SocketClient) or, e.g. for a host Emacs reached from Docker, its TCP
     # server (TcpClient). No emacsclient binary is used or required.
     def eval_lisp(lisp)
+      timeout = configuration.timeout
       reached = CLIENTS.any? do |client|
         next false unless client.available?
 
-        client.eval(lisp)
+        client.eval(lisp, timeout: timeout)
         true
       rescue EmacsServerProtocol::Error
         # Try the next client, e.g. a stale socket/server file.
@@ -108,4 +111,9 @@ module EmacsDebug
       warn "emacs_debug: no reachable Emacs server accepted the request" unless reached
     end
   end
+
+  @async_worker = AsyncWorker.new(
+    on_error: ->(error) { warn_error(error) },
+    on_drop: ->(max_size) { warn "emacs_debug: debug queue full (max #{max_size}), dropping debug message" }
+  )
 end

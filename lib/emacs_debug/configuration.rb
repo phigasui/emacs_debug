@@ -1,8 +1,9 @@
+require_relative "emacs_server_protocol"
+
 module EmacsDebug
-  # Holds the handful of roots that tell emacs_debug which frames belong to
-  # the app and how to translate a path from this process's filesystem to
-  # the one Emacs sees. Kept apart from the public API so emacs_debug.rb is
-  # just `debug` / `open_error` / dispatch.
+  # Holds configuration values such as app/container/host roots and client
+  # timeout. Kept apart from the public API so emacs_debug.rb is just
+  # `debug` / `open_error` / dispatch.
   class Configuration
     attr_writer :app_root, :container_root, :host_root
 
@@ -23,6 +24,26 @@ module EmacsDebug
     # "/Users/me/myapp/". Typically set via EMACS_DEBUG_HOST_ROOT.
     def host_root
       @host_root || ENV["EMACS_DEBUG_HOST_ROOT"]
+    end
+
+    # Maximum time (in seconds) clients wait when connecting to or reading from
+    # Emacs. Precedence: explicit `timeout=`, then `ENV["EMACS_DEBUG_TIMEOUT"]`,
+    # then `EmacsServerProtocol::DEFAULT_TIMEOUT`.
+    def timeout
+      return @timeout unless @timeout.nil?
+
+      parse_env_timeout(ENV["EMACS_DEBUG_TIMEOUT"])
+    end
+
+    def timeout=(value)
+      if value.nil?
+        @timeout = nil
+        return
+      end
+
+      raise ArgumentError, "timeout must be a positive finite number, got #{value.inspect}" unless valid_timeout?(value)
+
+      @timeout = value
     end
 
     # Returns whether +file+ is +app_root+ itself or lives under it on a
@@ -57,6 +78,31 @@ module EmacsDebug
 
     def root_prefix(root)
       root.end_with?("/") ? root : "#{root}/"
+    end
+
+    def valid_timeout?(value)
+      value.is_a?(Numeric) && value.real? && value.finite? && value.positive?
+    end
+
+    def parse_env_timeout(raw)
+      return EmacsServerProtocol::DEFAULT_TIMEOUT if raw.nil?
+
+      stripped = raw.strip
+      return EmacsServerProtocol::DEFAULT_TIMEOUT if stripped.empty?
+
+      parsed = Float(stripped)
+      return parsed if parsed.finite? && parsed.positive?
+
+      warn_invalid_env_timeout(raw)
+      EmacsServerProtocol::DEFAULT_TIMEOUT
+    rescue ArgumentError
+      warn_invalid_env_timeout(raw)
+      EmacsServerProtocol::DEFAULT_TIMEOUT
+    end
+
+    def warn_invalid_env_timeout(raw)
+      warn "emacs_debug: invalid EMACS_DEBUG_TIMEOUT=#{raw.inspect}; " \
+           "using default #{EmacsServerProtocol::DEFAULT_TIMEOUT}s"
     end
   end
 end

@@ -43,6 +43,8 @@ end
 
 `EmacsDebug.available?` は現在 Emacs に接続可能かどうか（ローカルソケットまたは TCP サーバファイルが存在するか）を返す。Emacs に到達できない場合、`debug` / `open_error` は何もしない（no-op）ため、条件分岐なしでそのまま呼び出して問題ない。
 
+`debug` は単一のバックグラウンドワーカースレッド（有界 FIFO キュー）へ Emacs との通信を積み、`#join` に応答するハンドル（到達不能時は `nil`）を返す。呼び出しごとにスレッドを無制限に生成せず、順序を保ったままアプリをブロックせずに処理する。一方 `open_error` は、プロセス終了直前にエラー報告が失われないよう同期実行される。リクエストを届けられなかった場合、アプリを中断せず `$stderr` へ 1 行の警告を出力する。
+
 ### 設定
 
 | 設定項目 | デフォルト値 | 用途 |
@@ -50,6 +52,7 @@ end
 | `EmacsDebug.app_root=` | Rails 定義時は `Rails.root/app/` | `open_error` で開くバックトレースフレームをこのパス配下に限定する |
 | `EmacsDebug.container_root=` | Rails 定義時は `Rails.root/` | **このプロセス**から見たチェックアウトのルート（例: コンテナ内の `/app/`） |
 | `EmacsDebug.host_root=` | `ENV["EMACS_DEBUG_HOST_ROOT"]` | Emacs プロセスから見た同じチェックアウトのルート。コンテナ内パスをホスト側パスへ変換するために使う |
+| `EmacsDebug.timeout=` | `ENV["EMACS_DEBUG_TIMEOUT"]` または `10`（秒） | Emacs への接続および応答待ちのタイムアウト秒数 |
 
 `container_root` と `host_root` は、Ruby と Emacs が別々の環境で動いている場合（典型的には Ruby が Docker 内、Emacs がホスト上）にのみ設定すればよい。
 
